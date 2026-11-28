@@ -622,7 +622,7 @@ test('692/AC-2 claiming or releasing a connected mailbox another pane owns only 
   try {
     const id = await R.bindReceiver();
     const before = R.mb(id);
-    for (const args of [['claim', id], ['release', id], ['release', id, '--next', 'w5:p5']]) {
+    for (const args of [['claim', id], ['release', id]]) {
       const { out } = R.cli(args, OTHER);
       assert.equal(out.ok, false, args.join(' '));
       assert.ok(out.message.includes('mailbox send --to w1:p1') && out.message.includes('--force'), out.message);
@@ -698,202 +698,14 @@ test('692/AC-4 a Codex claim records the pane it runs in, not the inherited pane
 // The receiver pane runs `mailbox renew`; the sender is w2:p2.
 const EMPTY_BOX = '────────────\n❯ \n────────────';
 
-test('672.3/AC-1 release --next queues notes addressed to the successor before it claims', async () => {
-  const R = rig();
-  try {
-    const id = await R.bindReceiver();
-    Object.assign(R.fake.panes[2], { label: 'successor', agent_session: null, agent_status: 'unknown' });
-    R.fake.screens['w4:p4'] = EMPTY_BOX;
-    R.write();
-    const released = R.cli(['release', '--next', 'successor'], RECEIVER);
-    const note = sendNote(R, 'successor', 'wait for the successor');
-    assert.equal(note.out.status, 'queued', JSON.stringify({ released, note }));
-    assert.equal(released.out.ok, true);
-    assert.equal(R.mb(id).handover.pane, 'w4:p4', 'an agent name resolves to its pane');
-    assert.equal(R.mb(id).state, 'disconnected');
-    assert.equal(R.state().letters[note.out.uid].mailbox, id);
-    const log = fs.readFileSync(R.env.FAKE_HERDR_LOG, 'utf8').trim().split('\n').map(line => JSON.parse(line).argv);
-    assert.ok(!log.some(args => args.slice(0, 3).join(' ') === 'agent prompt w4:p4'));
-    const toPrevious = sendNote(R, 'w1:p1', 'a note for the previous receiver');
-    assert.equal(R.state().letters[toPrevious.out.uid].mailbox, id);
-  } finally { R.cleanup(); }
-});
-
-test('672.3/AC-1 claiming delivers the queued note and clears the successor', async () => {
-  const R = rig({ mergeMs: 0 });
-  try {
-    const id = await R.bindReceiver();
-    const transcript = path.join(R.root, 'sid-4.jsonl');
-    R.fake.screens['w4:p4'] = EMPTY_BOX;
-    R.fake.transcripts['w4:p4'] = transcript;
-    R.write();
-    assert.equal(R.sessionStart('w4:p4', 'sid-4', 'startup').status, 0);
-    assert.equal(R.cli(['release', id, '--next', 'w4:p4'], RECEIVER).code, 0);
-    const note = sendNote(R, 'w4:p4', 'queued before claim').out;
-    assert.equal(note.status, 'queued');
-    assert.equal(fs.existsSync(transcript), false);
-
-    const successor = { HERDR_PANE_ID: 'w4:p4', HERDR_MAILBOX_SID: 'sid-4' };
-    assert.equal(R.cli(['claim', id], successor).out.ok, true);
-    assert.equal(R.mb(id).owner.pane, 'w4:p4');
-    assert.equal(R.mb(id).handover, undefined);
-    const batch = await until(() => Object.values(R.state().batches)
-      .find(b => b.members.includes(note.uid) && b.status === 'confirmed'), 'the queued note to reach the successor transcript');
-    assert.equal(batch.pane, 'w4:p4');
-    assert.match(fs.readFileSync(transcript, 'utf8'), /queued before claim/);
-  } finally { R.cleanup(); }
-});
-
-test('672.3/AC-1 panes without a mailbox or a pending handover still receive direct notes', async () => {
-  const R = rig();
-  try {
-    await R.bindReceiver();
-    R.fake.screens['w5:p5'] = EMPTY_BOX;
-    R.write();
-    assert.equal(R.cli(['release', '--next', 'w4:p4'], RECEIVER).code, 0);
-    const note = sendNote(R, 'w5:p5', 'ordinary direct note');
-    assert.equal(note.out.status, 'direct', JSON.stringify(note));
-    assert.equal(note.out.to, 'w5:p5');
-  } finally { R.cleanup(); }
-});
-
-test('672.3/AC-1 the previous receiver can add and replace the successor after release', async () => {
-  const R = rig();
-  try {
-    const id = await R.bindReceiver();
-    assert.equal(R.cli(['release'], RECEIVER).out.ok, true);
-    assert.equal(R.cli(['release', id, '--next', 'w4:p4']).out?.error, 'not_owner');
-    assert.equal(R.sessionStart('w1:p1', 'sid-nested', 'startup').status, 0);
-    const nested = { ...RECEIVER, HERDR_MAILBOX_SID: 'sid-nested' };
-    assert.equal(R.cli(['release', id, '--next', 'w4:p4'], nested).out.ok, true);
-    const first = sendNote(R, 'w4:p4', 'after adding a successor').out;
-    assert.equal(first.status, 'queued');
-    assert.equal(R.state().letters[first.uid].mailbox, id);
-
-    assert.equal(R.sessionStart('w1:p1', 'sid-fork', 'fork').status, 0);
-    const fork = { ...RECEIVER, HERDR_MAILBOX_SID: 'sid-fork' };
-    assert.equal(R.cli(['release', id, '--next', 'w5:p5'], fork).out.ok, true);
-    assert.equal(R.cli(['status', '--to', 'w4:p4']).out.mailbox, undefined);
-    const second = sendNote(R, 'w5:p5', 'after changing the successor').out;
-    assert.equal(second.status, 'queued');
-    assert.equal(R.state().letters[second.uid].mailbox, id);
-    assert.equal(R.cli(['claim', id], RECEIVER).out.ok, true);
-    assert.equal(R.cli(['status', '--to', 'w5:p5']).out.mailbox, undefined);
-  } finally { R.cleanup(); }
-});
-
-test('672.3/AC-1 release --next refuses a missing pane and leaves the mailbox connected', async () => {
+test('687/AC-1 release no longer takes --next and leaves the mailbox as it was', async () => {
   const R = rig();
   try {
     const id = await R.bindReceiver();
     const before = R.mb(id);
-    const refused = R.cli(['release', id, '--next', 'w9:p9'], RECEIVER);
-    assert.equal(refused.code, 1);
-    assert.equal(refused.out.error, 'pane_not_found');
+    const refused = R.cli(['release', '--next', 'w4:p4'], RECEIVER);
+    assert.notEqual(refused.code, 0, JSON.stringify(refused));
     assert.deepEqual(R.mb(id), before);
-  } finally { R.cleanup(); }
-});
-
-test('672.3/AC-1 the most recently released mailbox wins when two name the same successor', async () => {
-  const R = rig();
-  try {
-    const newer = await R.bindReceiver();
-    const other = { HERDR_PANE_ID: 'w5:p5', HERDR_MAILBOX_SID: 'sid-5' };
-    const bound = await R.raw({ op: 'bind', pane: other.HERDR_PANE_ID, caller: { pane: other.HERDR_PANE_ID, sid: other.HERDR_MAILBOX_SID } });
-    assert.equal(bound.ok, true);
-    const older = bound.mailbox;
-    assert.equal(R.cli(['release', older, '--next', 'w4:p4'], other).code, 0);
-    assert.equal(R.cli(['release', newer, '--next', 'w4:p4'], RECEIVER).code, 0);
-    const note = sendNote(R, 'w4:p4', 'route by release order').out;
-    assert.equal(note.status, 'queued');
-    assert.equal(R.state().letters[note.uid].mailbox, newer);
-
-    // Binding takes over the newer handover and ends the older one that names the same pane.
-    const successor = await R.raw({ op: 'bind', pane: 'w4:p4', caller: { pane: 'w4:p4', sid: 'sid-4' } });
-    assert.equal(successor.mailbox, newer);
-    assert.equal(R.mb(older).handover, undefined);
-    const toOwnMailbox = sendNote(R, 'w4:p4', 'the receiver has its own mailbox').out;
-    assert.equal(toOwnMailbox.status, 'queued');
-    assert.equal(R.state().letters[toOwnMailbox.uid].mailbox, newer);
-  } finally { R.cleanup(); }
-});
-
-test('672.3/AC-1 a handover to a pane comes before that pane\'s own disconnected mailbox', async () => {
-  const R = rig();
-  try {
-    const id = await R.bindReceiver();
-    const own = { HERDR_PANE_ID: 'w4:p4', HERDR_MAILBOX_SID: 'sid-4' };
-    const stale = (await R.raw({ op: 'bind', pane: 'w4:p4', caller: { pane: 'w4:p4', sid: 'sid-4' } })).mailbox;
-    assert.equal(R.cli(['release', id, '--next', 'w4:p4'], RECEIVER).code, 0);
-    const toConnected = sendNote(R, 'w4:p4', 'a connected mailbox comes first').out;
-    assert.equal(R.state().letters[toConnected.uid].mailbox, stale);
-    assert.equal(R.cli(['release', stale], own).code, 0);
-    const note = sendNote(R, 'w4:p4', 'to the handover, not the stale mailbox').out;
-    assert.equal(note.status, 'queued');
-    assert.equal(R.state().letters[note.uid].mailbox, id);
-  } finally { R.cleanup(); }
-});
-
-test('672.3/AC-1 claiming one handover ends the others that name the same pane', async () => {
-  const R = rig();
-  try {
-    const older = await R.bindReceiver();
-    const other = { HERDR_PANE_ID: 'w5:p5', HERDR_MAILBOX_SID: 'sid-5' };
-    const newer = (await R.raw({ op: 'bind', pane: 'w5:p5', caller: { pane: 'w5:p5', sid: 'sid-5' } })).mailbox;
-    assert.equal(R.cli(['release', older, '--next', 'w4:p4'], RECEIVER).code, 0);
-    assert.equal(R.cli(['release', newer, '--next', 'w4:p4'], other).code, 0);
-    const successor = { HERDR_PANE_ID: 'w4:p4', HERDR_MAILBOX_SID: 'sid-4' };
-    assert.equal(R.cli(['claim', newer], successor).out.ok, true);
-    assert.equal(R.mb(older).handover, undefined);
-    // Once the successor's own mailbox disconnects, its notes go there, not to the older handover.
-    assert.equal(R.cli(['release', newer], successor).code, 0);
-    const note = sendNote(R, 'w4:p4', 'after the successor released its mailbox').out;
-    assert.equal(R.state().letters[note.uid].mailbox, newer);
-  } finally { R.cleanup(); }
-});
-
-test('672.3/AC-1 mailbox open in the successor takes over the handed-over mailbox with its queued notes', async () => {
-  const R = rig();
-  try {
-    const id = await R.bindReceiver();
-    assert.equal(R.cli(['release', id, '--next', 'w4:p4'], RECEIVER).code, 0);
-    const note = sendNote(R, 'w4:p4', 'queued before open').out;
-    const opened = await R.raw({ op: 'bind', pane: 'w4:p4', caller: { pane: 'w4:p4', sid: 'sid-4' } });
-    assert.deepEqual([opened.ok, opened.mailbox, opened.created], [true, id, false]);
-    assert.equal(Object.keys(R.state().mailboxes).length, 1, 'no second mailbox');
-    assert.deepEqual([R.mb(id).state, R.mb(id).owner.pane, R.mb(id).handover], ['connected', 'w4:p4', undefined]);
-    assert.equal(R.state().letters[note.uid].mailbox, id);
-  } finally { R.cleanup(); }
-});
-
-test('672.3/AC-1 the successor follows its terminal, and is dropped when the pane id changes terminal or closes', async () => {
-  const R = rig({ registerGraceMs: 1500 });
-  try {
-    const id = await R.bindReceiver();
-    assert.equal(R.cli(['release', id, '--next', 'w4:p4'], RECEIVER).code, 0);
-    assert.equal(R.mb(id).handover.terminalId, 't4');
-    // Moved to another space: same terminal, new pane id.
-    R.fake.panes[2] = pane('w6:p4', 't4', 'sid-4');
-    R.write();
-    await until(() => R.mb(id).handover?.pane === 'w6:p4', 'the successor to follow its terminal');
-    assert.equal(sendNote(R, 'w6:p4', 'after the move').out.status, 'queued');
-    // The pane id now belongs to another terminal: dropped at once.
-    R.fake.panes[2] = pane('w6:p4', 't9', 'sid-9');
-    R.write();
-    await until(() => R.mb(id).handover === undefined, 'a reused pane id to drop the successor', 1000);
-    R.fake.screens['w6:p4'] = EMPTY_BOX;
-    R.write();
-    assert.equal(sendNote(R, 'w6:p4', 'not for the mailbox').out.status, 'direct');
-
-    // Closed: kept through the grace period, then dropped; the queued note stays for whoever claims.
-    assert.equal(R.cli(['release', id, '--next', 'w5:p5'], RECEIVER).code, 0);
-    const queued = sendNote(R, 'w5:p5', 'queued before the close').out;
-    R.fake.panes = R.fake.panes.filter(p => p.pane_id !== 'w5:p5');
-    R.write();
-    await sleep(700);
-    assert.equal(R.mb(id).handover?.pane, 'w5:p5', 'still named within the grace period');
-    await until(() => R.mb(id).handover === undefined, 'a closed successor to be dropped', 4000);
-    assert.deepEqual([R.mb(id).state, R.state().letters[queued.uid].mailbox], ['disconnected', id]);
   } finally { R.cleanup(); }
 });
 

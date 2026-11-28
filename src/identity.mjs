@@ -35,7 +35,7 @@ const text = table({
 
 const fail = (error, message, extra) => ({ ok: false, error, message, ...extra });
 // Writes that only the receiver (through the CLI) or the user (through the screen) may perform.
-const OWNER_OPS = new Set(['answer', 'submit', 'bulk', 'deliver-now', 'resolve-batch', 'close', 'deliver', 'release', 'release-next', 'renew', 'away']);
+const OWNER_OPS = new Set(['answer', 'submit', 'bulk', 'deliver-now', 'resolve-batch', 'close', 'deliver', 'release', 'renew', 'away']);
 // Of those, the owner agent may run only these; answering and sending for the user is the screen's job.
 // Releasing is judged apart (see checkRelease).
 const AGENT_OPS = new Set(['close', 'deliver', 'renew', 'away']);
@@ -49,8 +49,6 @@ const missing = new Map();
 // Mailboxes whose pane reports no conversation (the agent has not resumed, or only a shell is left): they stay
 // connected, but nothing may be typed into the pane.
 const noConversation = new Set();
-// Since when the pane a released mailbox names as its successor has been missing from herdr's list.
-const successorMissing = new Map();
 
 const answered = l => Boolean(l.draft && (l.draft.choice || l.draft.text?.trim()));
 const registrationsOf = pane => api.state.registrations[pane] ?? [];
@@ -80,10 +78,6 @@ function takeOver(box, owner) {
   box.owner = { ...owner, generation: (from?.generation ?? 0) + 1 };
   box.state = 'connected';
   box.disconnect = null;
-  // The new receiver's pane is no longer waiting for a mailbox: every handover naming it, this one or an older one, ends.
-  for (const other of Object.values(api.state.mailboxes)) {
-    if (other === box || other.handover?.pane === owner.pane) { delete other.handover; successorMissing.delete(other.id); }
-  }
   box.paused = null;
   unverified.delete(box.id);
   for (const l of Object.values(api.state.letters)) {
@@ -96,20 +90,10 @@ function boxesOf(pane) {
   return Object.values(api.state.mailboxes).filter(b => b.owner?.pane === pane);
 }
 
-function latestHandoverTo(pane) {
-  let latest;
-  for (const box of Object.values(api.state.mailboxes)) {
-    if (box.state !== 'disconnected' || box.handover?.pane !== pane) continue;
-    if (!latest || box.handover.order > latest.handover.order) latest = box;
-  }
-  return latest;
-}
-
-// The mailbox a pane's letters go to and the pane binds to: its connected mailbox, then a mailbox released to it,
-// then its own disconnected one. One order for route and bind, so a handed-over mailbox keeps its MB id.
+// The mailbox a pane's letters go to and the pane binds to: its connected mailbox, else its latest disconnected one.
 function mailboxOfPane(pane) {
   const boxes = boxesOf(pane);
-  return boxes.find(b => b.state === 'connected') ?? latestHandoverTo(pane) ?? boxes.at(-1);
+  return boxes.find(b => b.state === 'connected') ?? boxes.at(-1);
 }
 
 // canDeliver(mbId): the pane and transcript a letter may go to right now, or why it may not.
@@ -134,20 +118,19 @@ export function checkOwner(mbId, req, ctx) {
     if (req.generation !== (box.owner?.generation ?? 0)) return fail('stale_owner', 'the mailbox changed hands; reload it');
     return null;
   }
-  if (req.op === 'release' || req.op === 'release-next') return checkRelease(box, req, caller);
+  if (req.op === 'release') return checkRelease(box, req, caller);
   if (AGENT_OPS.has(req.op) && !isEmpty(box) && callerPane(req, caller) === box.owner.pane) return null;
   return fail('not_owner', 'only the owner of this mailbox can do that');
 }
 
 // The owner releases freely; anyone else is told to check with the owner first, or forces it. A mailbox with nothing
-// to release passes here and is refused by release itself, except that only the previous owner renames its successor.
+// to release passes here and is refused by release itself.
 function checkRelease(box, req, caller) {
   if (req.force || !box.owner) return null;
   const pane = callerPane(req, caller);
   if (pane && pane === box.owner.pane) return null;
   if (!isEmpty(box)) return fail('not_owner', text.releaseOwned(box.id, ownerLabel(box.owner), box.owner.pane));
-  if (req.op === 'release') return null;
-  return fail('not_owner', `only the previous receiver can change the successor; to take over this mailbox, run mailbox claim ${box.id} in your pane, then mailbox release ${box.id} --next <pane>`);
+  return null;
 }
 
 function mailboxesOfRequest(req) {
@@ -280,21 +263,11 @@ async function claim(req, ctx) {
 
 // The receiver hands the mailbox over on purpose: it is empty at once, so the next agent can claim it. Letters and
 // drafts stay, as with any disconnect. A disconnected mailbox that still has its owner can be released too.
-async function release(req) {
+function release(req) {
   const box = api.state.mailboxes[req.mailbox];
   if (!box) return fail('unknown_mailbox', `no mailbox ${req.mailbox}`);
-  const withSuccessor = req.op === 'release-next';
-  const alreadyReleased = box.state === 'disconnected' && box.disconnect?.reason === 'released';
-  if (!box.owner || box.state === 'renewed' || (alreadyReleased && !withSuccessor)) return fail('not_connected', 'this mailbox has no owner, so there is nothing to release');
-  if (withSuccessor) {
-    let pane;
-    try { if (req.nextPane) pane = await herdr.paneGet(req.nextPane); } catch { /* refuse an unresolvable pane */ }
-    if (!pane?.pane_id) return fail('pane_not_found', `no pane ${req.nextPane}; pass an existing pane id to --next`);
-    const previous = latestHandoverTo(pane.pane_id);
-    box.handover = { pane: pane.pane_id, terminalId: pane.terminal_id, order: (previous?.handover.order ?? 0) + 1 };
-    successorMissing.delete(box.id);
-  }
-  if (!alreadyReleased) disconnect(box, 'released');
+  if (isEmpty(box) || box.state === 'renewed') return fail('not_connected', 'this mailbox has no owner, so there is nothing to release');
+  disconnect(box, 'released');
   api.save();
   return { ok: true, mailbox: box.id, claim: `mailbox claim ${box.id}` };
 }
@@ -392,33 +365,12 @@ function reconcileConversation(box, pane, changed) {
   return changed;
 }
 
-// Keeps a released mailbox's successor pointing at the pane that was named, judged as reconcileOne judges an owner:
-// a pane moved to another space is found by its terminal; a pane gone past the grace period, or a pane id now held
-// by another terminal, drops the successor. No time limit otherwise: a new agent may wait long at a start-up prompt.
-// Letters already queued stay in the mailbox for whoever claims it.
-function reconcileSuccessor(box, panes) {
-  const h = box.handover;
-  const drop = () => { delete box.handover; successorMissing.delete(box.id); return true; };
-  const pane = panes.find(p => p.pane_id === h.pane);
-  if (pane) {
-    successorMissing.delete(box.id);
-    if (h.terminalId === undefined) { h.terminalId = pane.terminal_id; return true; }
-    return pane.terminal_id === h.terminalId ? false : drop();
-  }
-  const moved = h.terminalId !== undefined && panes.find(p => p.terminal_id === h.terminalId);
-  if (moved) { successorMissing.delete(box.id); h.pane = moved.pane_id; return true; }
-  const since = successorMissing.get(box.id) ?? api.now();
-  successorMissing.set(box.id, since);
-  return api.now() - since >= timings.registerGraceMs ? drop() : false;
-}
-
 async function reconcile() {
   let panes;
   try { panes = await herdr.paneList(); } catch { return; } // herdr unreachable: judge nothing
   let changed = false;
   for (const box of Object.values(api.state.mailboxes)) {
     if (box.state === 'connected' && box.owner) changed = reconcileOne(box, panes) || changed;
-    else if (box.state === 'disconnected' && box.handover) changed = reconcileSuccessor(box, panes) || changed;
   }
   if (changed) api.save();
 }
@@ -432,7 +384,6 @@ export default function registerIdentity(a) {
   api.op('register', register, { mutates: true });
   api.op('claim', claim, { mutates: true });
   api.op('release', release, { mutates: true });
-  api.op('release-next', release, { mutates: true });
   api.op('renew', renew, { mutates: true });
   api.tick('reconcile', reconcile, timings.reconcileMs);
 }
