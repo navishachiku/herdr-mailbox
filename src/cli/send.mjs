@@ -1,5 +1,6 @@
 // mailbox send: put a note, decision question or discussion question into a mailbox.
 import path from 'node:path';
+import { claimantPane } from '../sender.mjs';
 import { ownNames, stripOwnPrefix } from '../signature.mjs';
 
 export const options = {
@@ -23,11 +24,16 @@ export const usage = `  mailbox send --to <address|MB-id> --type note <text>
 
 export async function build(v, positionals, h) {
   if (!v.to || !v.type) h.usage('--to and --type are required');
+  // A card is the owner's to send, so the pane it runs in is told as for the other owner commands; --from names the
+  // sender and cannot make another pane the owner. null when that pane cannot be told.
+  const card = v.type === 'decision' || v.type === 'discussion';
+  const runsIn = card ? await claimantPane() ?? null : undefined;
+  const from = (v.from ? null : runsIn) ?? h.from;
   // The signature is added by the program; a role prefix the sender typed itself is dropped first.
-  const names = await ownNames(h.from);
+  const names = await ownNames(from);
   const strip = t => (t == null ? t : stripOwnPrefix(t, names));
   return {
-    op: 'send', to: await h.target(v.to), from: h.from, type: v.type, text: strip(v.text ?? positionals.join(' ')), question: strip(v.question),
+    op: 'send', to: await h.target(v.to), from, runsIn, type: v.type, text: strip(v.text ?? positionals.join(' ')), question: strip(v.question),
     options: v.option, tradeoffs: v.tradeoff?.map(strip), whyOpen: strip(v['why-open']), steps: v.step?.map(strip), whyNotAgent: v['why-not-agent']?.map(strip), recommend: v.recommend, idea: strip(v.idea), priority: v.priority, tags: v.tag,
     attach: v.attach?.map(f => path.resolve(f)), supersedes: v.supersedes,
     source: v.source, sourceUid: v['source-uid'],

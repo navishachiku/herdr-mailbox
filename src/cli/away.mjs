@@ -1,5 +1,5 @@
 // mailbox away on|off: the receiver tells its mailbox the user is away (on) or back (off).
-import { call } from '../ipc.mjs';
+import { ownMailbox } from '../sender.mjs';
 
 export const options = {};
 
@@ -7,7 +7,5 @@ export const usage = '  mailbox away on|off   (run in the receiver pane; while a
 
 export async function build(v, positionals, h) {
   if (positionals.length !== 1 || !['on', 'off'].includes(positionals[0])) h.usage('away takes on or off');
-  const pane = process.env.HERDR_PANE_ID;
-  const found = await call({ op: 'screen-find', pane }).catch(() => ({}));
-  return { op: 'away', mailbox: found.mailbox, generation: found.generation, on: positionals[0] === 'on' };
+  return { op: 'away', ...await ownMailbox(), on: positionals[0] === 'on' };
 }

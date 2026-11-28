@@ -1,5 +1,6 @@
 // mailbox open: open the mailbox screen next to this pane (focus it if open, close it when run from inside it).
 import { call } from '../ipc.mjs';
+import { claimantPane } from '../sender.mjs';
 
 export const options = {};
 
@@ -15,7 +16,8 @@ export async function ensureMailbox(pane, caller) {
 }
 
 export async function build(v, positionals, h) {
-  const pane = process.env.HERDR_PANE_ID;
+  // A Codex tool call may inherit another pane's id; it is used only when the caller's own pane cannot be told.
+  const pane = await claimantPane() ?? process.env.HERDR_PANE_ID;
   await ensureMailbox(pane, { pane, sid: process.env.HERDR_MAILBOX_SID, viaPlugin: true });
   return { op: 'screen-open', pane };
 }

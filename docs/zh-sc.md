@@ -91,7 +91,7 @@ delivery = "herdr"
 
 信箱画面没开着时，新的决策题或讨论题进来会弹出一条带题目的 Herdr 通知；画面开着就不弹。worker 用下面的 `mailbox send` 寄信给 leader。
 
-**信箱认领**：leader 的对话被替换后，信箱会断开，信件都还留着。在新 agent 的 pane 里运行画面上显示的那行 `mailbox claim MB-xxxx`，信箱就重新接上了。有意交给接手者时，先在当前接收者的 pane 运行 `mailbox release`：信箱立刻断开，接手者的认领不必等这个 pane 被判定消失（约 20 秒）。加上 `--next <pane 或 agent 名称>` 可指定接手者的 pane：寄给该 pane 的笔记会在这个信箱排队，直到信箱被认领，不会打进 agent 还在启动的 pane。
+**信箱认领**：leader 的对话被替换后，信箱会断开，信件都还留着。在新 agent 的 pane 里运行画面上显示的那行 `mailbox claim MB-xxxx`。主人放手之前，信箱一直属于原来的 pane：在那个 pane 运行会立刻接回来；从别的 pane 执行 `claim` 或 `release` 不会改动任何东西，只回警告叫你先向主人确认；主人已不在或卡住时才加 `--force`。有意交给接手者时，先在当前接收者的 pane 运行 `mailbox release`：信箱立刻变成没有主人，信件和草稿都保留，接手者认领时不必加 `--force`。加上 `--next <pane 或 agent 名称>` 可指定接手者的 pane：寄给该 pane 的笔记会在这个信箱排队，直到信箱被认领，不会打进 agent 还在启动的 pane。
 
 **信箱换新**：想用全新的编号重新开始、不背着一长串历史时，在收件方的 pane 里运行 `mailbox renew`，或点画面上方的 **换新**。pane 会拿到新的信箱编号，画面也改显示新信箱。还没送出的消息和题目连同草稿一起搬过去，批次记录留在旧编号。寄到旧编号的信会永久转寄到最新的信箱，寄件人的回执会说明编号已更改。
 
@@ -139,7 +139,7 @@ mailbox send --to <address|MB-id> --type decision \
 
 ## 已知问题
 
-- **Codex：还不能拥有信箱。** Codex 0.163 的所有对话都跑在同一个共享的后台服务器里，所以 Herdr 的 Codex 集成会把每个对话都报告到启动那个服务器的 pane，Codex 自己的 pane 拿不到可以绑定信箱的对话 id。Codex 仍然可以寄信，寄给没有信箱的 Codex pane 的一般消息，会签名后直接打进去一次。Codex 的 `HERDR_PANE_ID` 可能指向错误的 pane，所以 Codex 寄信时必须用 `--from <pane id>` 指明自己的 pane。
+- **Codex：经由共享的后台服务器时不能拥有信箱。** Codex 的所有对话都跑在同一个共享的后台服务器里时（在 Codex 0.163 看到），Herdr 的 Codex 集成会把每个对话都报告到启动那个服务器的 pane，Codex 自己的 pane 拿不到可以绑定信箱的对话 id。用 `--no-daemon` 启动的 Codex 可以拥有信箱（在 Codex 0.172.0 看到）。Codex 仍然可以寄信，寄给没有信箱的 Codex pane 的一般消息，会签名后直接打进去一次。Codex 的 `HERDR_PANE_ID` 可能指向错误的 pane，所以 Codex 寄信时必须用 `--from <pane id>` 指明自己的 pane。
 - **agy：skill 没有装到 agy 读取的位置。** `skills` CLI 装不进 agy 加载 skill 的文件夹，所以 `npx skills add` 对 agy 无效。这是该 CLI 的限制，信箱不另外绕过。
 - **agy：沙盒开着时送不出信。** agy 用 `herdr agent prompt` 直送给信箱拥有者的消息，会被改写成寄进信箱的一般消息；但 agy 的沙盒开着时，`herdr` 与 `mailbox send` 都执行不了（信箱 daemon 的 socket 也被挡），所以不论对方有没有信箱，它都寄不出任何东西。
 

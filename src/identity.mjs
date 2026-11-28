@@ -1,6 +1,6 @@
-// Who a mailbox belongs to. A mailbox is bound to one conversation in one pane; reconcile keeps that binding
-// true as herdr moves panes, restarts or changes the conversation, and anything that no longer matches is
-// disconnected until another agent claims it. Delivery asks canDeliver() before sending anything.
+// Who a mailbox belongs to. Its owner is a herdr pane: that alone decides who may act on it. Letters are delivered
+// into one conversation in that pane; reconcile keeps that binding true as herdr moves panes, restarts or changes the
+// conversation, and anything that no longer matches is disconnected. Delivery asks canDeliver() before sending anything.
 import * as herdr from './herdr.mjs';
 import { newMailboxId, latestMailbox } from './core.mjs';
 import { table } from './messages.mjs';
@@ -9,6 +9,9 @@ import { timings } from './timings.mjs';
 const text = table({
   en: {
     claimed: 'This mailbox has already been claimed.',
+    claimOwned: (id, owner, pane) => `${id} has an owner, ${owner}, so nothing was changed. Check with the owner first: mailbox send --to ${pane} --type note "<text>". Only if the owner is gone or stuck, run: mailbox claim ${id} --force`,
+    releaseOwned: (id, owner, pane) => `${id} has an owner, ${owner}, so nothing was changed. Check with the owner first: mailbox send --to ${pane} --type note "<text>". Only if the owner is gone or stuck, run this release again with --force`,
+    unknownPane: 'cannot tell which pane this command runs in, so the mailbox was not claimed',
     ownerChanged: id => `The receiver of ${id} changed since your last message; replies now go to the new receiver.`,
     needsReconfirm: 'The receiver changed; the user must confirm this answer again before it is sent.',
     renewed: (from, to) => `${from} was replaced by ${to}; your letter went to ${to}. Send to ${to} from now on.`,
@@ -18,6 +21,9 @@ const text = table({
   },
   'zh-TW': {
     claimed: '這個信箱已被認領。',
+    claimOwned: (id, owner, pane) => `${id} 已有主人 ${owner}，沒有做任何改動。先向主人確認：mailbox send --to ${pane} --type note "<內容>"。主人已不在或卡住時才執行：mailbox claim ${id} --force`,
+    releaseOwned: (id, owner, pane) => `${id} 已有主人 ${owner}，沒有做任何改動。先向主人確認：mailbox send --to ${pane} --type note "<內容>"。主人已不在或卡住時才加 --force 重跑這次放手`,
+    unknownPane: '無法判定這個指令在哪個 pane 執行，沒有認領信箱',
     ownerChanged: id => `${id} 的接收者在你上次寄信後已變更；之後的回覆會送給新接收者。`,
     needsReconfirm: '接收者已變更，這個答案需要使用者再確認一次才會送出。',
     renewed: (from, to) => `${from} 已改為 ${to}；你的信已送到 ${to}，之後請寄給 ${to}。`,
@@ -30,8 +36,9 @@ const text = table({
 const fail = (error, message, extra) => ({ ok: false, error, message, ...extra });
 // Writes that only the receiver (through the CLI) or the user (through the screen) may perform.
 const OWNER_OPS = new Set(['answer', 'submit', 'bulk', 'deliver-now', 'resolve-batch', 'close', 'deliver', 'release', 'release-next', 'renew', 'away']);
-// Of those, the receiver agent may run only these; answering and sending for the user is the screen's job.
-const AGENT_OPS = new Set(['close', 'deliver', 'release', 'release-next', 'renew', 'away']);
+// Of those, the owner agent may run only these; answering and sending for the user is the screen's job.
+// Releasing is judged apart (see checkRelease).
+const AGENT_OPS = new Set(['close', 'deliver', 'renew', 'away']);
 const KEEP_REGISTRATIONS = 5;
 
 let api;
@@ -47,16 +54,17 @@ const successorMissing = new Map();
 
 const answered = l => Boolean(l.draft && (l.draft.choice || l.draft.text?.trim()));
 const registrationsOf = pane => api.state.registrations[pane] ?? [];
+// A mailbox is empty when nobody ever claimed it or its owner released it. One that disconnected for any other
+// reason (a closed pane, say) still has its owner.
+const isEmpty = box => !box.owner || (box.state === 'disconnected' && box.disconnect?.reason === 'released');
+// The owner is a herdr pane, whatever conversation runs in it. req.from is the pane the command really runs in (a
+// Codex tool call may inherit another pane's HERDR_PANE_ID), null when that cannot be told.
+const callerPane = (req, caller) => (req.from !== undefined ? req.from : caller.pane);
+const ownerLabel = owner => (owner.name ? `${owner.name} (${owner.pane})` : owner.pane);
 
 function latestRegistration(pane, match) {
   return registrationsOf(pane).filter(match).at(-1);
 }
-
-// Moving a conversation to the background makes Claude Code start a forked conversation in the same pane (a
-// SessionStart with source "fork"); the receiver keeps working there, so the pane's fork conversations are
-// candidates for the receiver's own, and a mailbox command run from one still comes from the receiver.
-const isForkOf = (pane, sid) => Boolean(sid) && registrationsOf(pane).some(r => r.sid === sid && r.source === 'fork');
-const isReceiverSid = (box, pane, sid) => Boolean(sid) && (sid === box.owner.convo || isForkOf(pane, sid));
 
 function disconnect(box, reason) {
   box.state = 'disconnected';
@@ -116,7 +124,7 @@ export function canDeliver(mbId) {
 export const whoami = canDeliver;
 
 // Shared by delivery and the screen: null when the caller may write to this mailbox, else the failure to return.
-// The screen (viaPlugin) carries the generation it displayed; a receiver agent must be the bound pane and conversation.
+// The screen (viaPlugin) carries the generation it displayed; an agent must run in the owner pane.
 export function checkOwner(mbId, req, ctx) {
   const box = api.state.mailboxes[mbId];
   if (!box) return null;
@@ -126,12 +134,20 @@ export function checkOwner(mbId, req, ctx) {
     if (req.generation !== (box.owner?.generation ?? 0)) return fail('stale_owner', 'the mailbox changed hands; reload it');
     return null;
   }
-  const updatingHandover = req.op === 'release-next' && box.state === 'disconnected';
-  const canReleaseAgain = updatingHandover && box.disconnect?.reason === 'released';
-  if (AGENT_OPS.has(req.op) && (box.state === 'connected' || canReleaseAgain)
-    && caller.pane === box.owner?.pane && isReceiverSid(box, caller.pane, caller.sid)) return null;
-  if (updatingHandover) return fail('not_owner', `only the previous receiver can change the successor; to take over this mailbox, run mailbox claim ${mbId} in your pane, then mailbox release ${mbId} --next <pane>`);
-  return fail('not_owner', 'only the current receiver of this mailbox can do that');
+  if (req.op === 'release' || req.op === 'release-next') return checkRelease(box, req, caller);
+  if (AGENT_OPS.has(req.op) && !isEmpty(box) && callerPane(req, caller) === box.owner.pane) return null;
+  return fail('not_owner', 'only the owner of this mailbox can do that');
+}
+
+// The owner releases freely; anyone else is told to check with the owner first, or forces it. A mailbox with nothing
+// to release passes here and is refused by release itself, except that only the previous owner renames its successor.
+function checkRelease(box, req, caller) {
+  if (req.force || !box.owner) return null;
+  const pane = callerPane(req, caller);
+  if (pane && pane === box.owner.pane) return null;
+  if (!isEmpty(box)) return fail('not_owner', text.releaseOwned(box.id, ownerLabel(box.owner), box.owner.pane));
+  if (req.op === 'release') return null;
+  return fail('not_owner', `only the previous receiver can change the successor; to take over this mailbox, run mailbox claim ${box.id} in your pane, then mailbox release ${box.id} --next <pane>`);
 }
 
 function mailboxesOfRequest(req) {
@@ -140,21 +156,19 @@ function mailboxesOfRequest(req) {
   return [...new Set(uids.map(uid => api.state.letters[uid]?.mailbox).filter(Boolean))];
 }
 
-// A decision or discussion card goes into a mailbox only from that mailbox's receiver: the pane that owns it and, when
-// the caller says which conversation it is (Claude exports it; Codex does not), that pane's receiver conversation.
-function cardGuard(req, ctx) {
+// A decision or discussion card goes into a mailbox only from the pane that owns it.
+function cardGuard(req) {
   const dest = route(req.to);
   if (dest.ok === false || dest.kind !== 'mailbox') return null;
   const box = api.state.mailboxes[dest.id];
   if (!box) return null;
   if (box.state !== 'connected' || !box.owner) return fail('not_owner', text.cardNoReceiver(box.id));
-  const sid = ctx?.caller?.sid;
-  if (req.from === box.owner.pane && (!sid || isReceiverSid(box, req.from, sid))) return null;
+  if (req.from === box.owner.pane && (!req.runsIn || req.runsIn === box.owner.pane)) return null;
   return fail('not_owner', text.cardNotOwner(box.id, box.owner.pane));
 }
 
 function guard(op, req, ctx) {
-  if (op === 'send' && (req.type === 'decision' || req.type === 'discussion')) return cardGuard(req, ctx);
+  if (op === 'send' && (req.type === 'decision' || req.type === 'discussion')) return cardGuard(req);
   if (!OWNER_OPS.has(op)) return null;
   for (const id of mailboxesOfRequest(req)) {
     const denied = checkOwner(id, req, ctx);
@@ -194,6 +208,14 @@ function annotate(kind, mbId, sender) {
   return extra;
 }
 
+// The herdr agent name of a pane, kept on the owner to be shown; the pane id is what identifies it.
+async function agentName(pane) {
+  try {
+    const { name } = await herdr.agentGet(pane);
+    return name ? { name } : {};
+  } catch { return {}; }
+}
+
 async function bind(req, ctx) {
   let pane;
   try { pane = await herdr.paneGet(req.pane); } catch { return fail('pane_not_found', `no pane ${req.pane}`); }
@@ -201,10 +223,9 @@ async function bind(req, ctx) {
   // An agent that herdr detects but has no conversation id for yet (a start-up prompt is still open) is not a non-agent.
   if (!convo) return fail(pane.agent ? 'agent_not_ready' : 'not_agent', `pane ${req.pane} has no agent conversation`);
   const caller = ctx.caller ?? {};
-  const allowed = caller.viaPlugin || (caller.pane === req.pane && caller.sid && (caller.sid === convo || isForkOf(req.pane, caller.sid)));
-  if (!allowed) return fail('not_owner', 'only the user or the main conversation of this pane can bind its mailbox');
+  if (!caller.viaPlugin && caller.pane !== req.pane) return fail('not_owner', 'only the user or this pane can bind its mailbox');
   const owner = {
-    pane: req.pane, terminalId: pane.terminal_id, convo,
+    pane: req.pane, ...await agentName(req.pane), terminalId: pane.terminal_id, convo,
     transcript: latestRegistration(req.pane, r => r.sid === convo)?.transcript ?? null,
   };
   const box = mailboxOfPane(req.pane);
@@ -233,30 +254,38 @@ function register(req) {
 async function claim(req, ctx) {
   const box = api.state.mailboxes[req.mailbox];
   if (!box) return fail('unknown_mailbox', `no mailbox ${req.mailbox}`);
-  if (box.state !== 'disconnected') return fail('already_claimed', text.claimed);
+  if (box.state === 'renewed') return fail('already_claimed', text.claimed);
   const caller = ctx.caller ?? {};
-  if (!caller.pane) return fail('bad_caller', 'claim must run inside the agent pane that takes over');
+  const paneId = callerPane(req, caller);
+  if (!req.force) {
+    const own = Boolean(paneId) && box.owner?.pane === paneId;
+    if (own && box.state === 'connected') return fail('already_claimed', text.claimed);
+    // A caller whose pane cannot be told has not shown it is the owner, so it gets the same warning as anyone else.
+    if (!own && !isEmpty(box)) return fail('already_claimed', text.claimOwned(box.id, ownerLabel(box.owner), box.owner.pane));
+  }
+  // Without a pane there is no owner to record, forced or not.
+  if (paneId === null) return fail('bad_caller', text.unknownPane);
+  if (!paneId) return fail('bad_caller', 'claim must run inside the agent pane that takes over');
   let pane;
-  try { pane = await herdr.paneGet(caller.pane); } catch { return fail('pane_not_found', `no pane ${caller.pane}`); }
+  try { pane = await herdr.paneGet(paneId); } catch { return fail('pane_not_found', `no pane ${paneId}`); }
   const convo = pane.agent_session?.value;
-  if (!convo) return fail('not_agent', `pane ${caller.pane} has no agent conversation`);
-  if (caller.sid && caller.sid !== convo && !isForkOf(caller.pane, caller.sid)) return fail('not_owner', 'a nested conversation cannot claim for this pane');
+  if (!convo) return fail('not_agent', `pane ${paneId} has no agent conversation`);
   takeOver(box, {
-    pane: caller.pane, terminalId: pane.terminal_id, convo,
-    transcript: latestRegistration(caller.pane, r => r.sid === convo)?.transcript ?? null,
+    pane: paneId, ...await agentName(paneId), terminalId: pane.terminal_id, convo,
+    transcript: latestRegistration(paneId, r => r.sid === convo)?.transcript ?? null,
   });
   api.save();
   return { ok: true, mailbox: box.id, owner: { pane: box.owner.pane, generation: box.owner.generation } };
 }
 
-// The receiver hands the mailbox over on purpose: it disconnects at once, so the next agent can claim it without
-// waiting for this pane to be judged gone. Letters and drafts stay, as with any disconnect.
+// The receiver hands the mailbox over on purpose: it is empty at once, so the next agent can claim it. Letters and
+// drafts stay, as with any disconnect. A disconnected mailbox that still has its owner can be released too.
 async function release(req) {
   const box = api.state.mailboxes[req.mailbox];
   if (!box) return fail('unknown_mailbox', `no mailbox ${req.mailbox}`);
   const withSuccessor = req.op === 'release-next';
   const alreadyReleased = box.state === 'disconnected' && box.disconnect?.reason === 'released';
-  if (box.state !== 'connected' && !(withSuccessor && alreadyReleased)) return fail('not_connected', 'this mailbox is not connected, so there is nothing to release');
+  if (!box.owner || box.state === 'renewed' || (alreadyReleased && !withSuccessor)) return fail('not_connected', 'this mailbox has no owner, so there is nothing to release');
   if (withSuccessor) {
     let pane;
     try { if (req.nextPane) pane = await herdr.paneGet(req.nextPane); } catch { /* refuse an unresolvable pane */ }

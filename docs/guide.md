@@ -134,7 +134,7 @@ The screen is written for the mouse: clicking a text field gives it the keyboard
 
 ## Receiver identity
 
-A mailbox belongs to a receiver, not to a pane address. The daemon checks each connected mailbox every few seconds:
+A mailbox's owner is a Herdr pane, and its letters are delivered into one conversation in that pane. The daemon checks each connected mailbox every few seconds:
 
 | What happened | What the mailbox does |
 | --- | --- |
@@ -144,7 +144,7 @@ A mailbox belongs to a receiver, not to a pane address. The daemon checks each c
 | `resume` or `compact` of the same conversation | Nothing changes. |
 | A different conversation started in the pane | Disconnects. |
 | The pane closed | Disconnects. |
-| A nested Claude started in the same pane | Ignored; only the pane's main conversation counts. |
+| A nested Claude started in the same pane | Ignored for delivery; letters go to the pane's main conversation. |
 
 A disconnected mailbox keeps its letters and shows a banner with the command to take it over:
 
@@ -152,9 +152,9 @@ A disconnected mailbox keeps its letters and shows a banner with the command to 
 mailbox claim MB-xxxx
 ```
 
-Any other receiver can claim a disconnected mailbox. A mailbox that is still connected refuses with `already_claimed`. After a claim, the answers you had given on the screen ask for one more confirmation (**Confirm answer**) before they can be sent, and senders get a notice on their next receipt that the receiver changed.
+A mailbox that nobody has claimed, or that its owner released, has no owner: any agent can claim it. Releasing removes nothing; letters and drafts stay. Otherwise it has an owner pane, also after it disconnected because that pane closed or another conversation started there. In the owner pane `release` goes ahead, and `claim` reconnects a disconnected mailbox; on one that is still connected `claim` answers `already_claimed` and changes nothing. From another pane `claim` and `release` change nothing and answer with a warning (`already_claimed` from `claim`, `not_owner` from `release`) to check with the owner first and to add `--force` only when the owner is gone or stuck. For every command only the owner may run (`claim`, `release`, `close`, `renew`, `away`, `deliver`, and sending decision or discussion cards) the pane counts, not the conversation, so a nested agent in the owner pane counts as the owner. Only `claim` and `release` take `--force`. After a claim, the answers you had given on the screen ask for one more confirmation (**Confirm answer**) before they can be sent, and senders get a notice on their next receipt that the receiver changed.
 
-To hand the mailbox over on purpose, the receiver runs `mailbox release` in its pane: the mailbox disconnects at once. `mailbox release --next <pane or agent name>` also names the successor's pane; the same pane and conversation can run it again to change the successor. Until the mailbox is claimed, notes sent to that pane wait in this mailbox instead of being typed into a pane whose agent may still be starting; the successor gets them when it runs `mailbox claim` or `mailbox open`. A successor pane that moves to another space is followed by its terminal. One that closes, or whose pane id passes to another terminal, is dropped, and the queued notes stay for whoever claims the mailbox.
+To hand the mailbox over on purpose, the receiver runs `mailbox release` in its pane: the mailbox has no owner from then on, and its letters and drafts stay. `mailbox release --next <pane or agent name>` also names the successor's pane; the same pane can run it again to change the successor. Until the mailbox is claimed, notes sent to that pane wait in this mailbox instead of being typed into a pane whose agent may still be starting; the successor gets them when it runs `mailbox claim` or `mailbox open`. A successor pane that moves to another space is followed by its terminal. One that closes, or whose pane id passes to another terminal, is dropped, and the queued notes stay for whoever claims the mailbox.
 
 ### While the user is away
 

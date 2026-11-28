@@ -342,7 +342,7 @@ test('200/AC-7 two agents claiming one disconnected mailbox at once: one wins, t
   const R = rig();
   try {
     const id = await R.bindReceiver();
-    await R.disconnect(id);
+    assert.equal(R.cli(['release', id], { HERDR_PANE_ID: 'w1:p1' }).out.ok, true);
     const env = pane => ({ HERDR_PANE_ID: pane, HERDR_MAILBOX_SID: pane === 'w4:p4' ? 'sid-4' : 'sid-5' });
     const results = await Promise.all(['w4:p4', 'w5:p5'].map(p => R.cliAsync(['claim', id], env(p))));
     const ok = results.filter(r => r.out.ok);
@@ -362,7 +362,7 @@ test('200/AC-8 after a claim the new receiver owns the letters and the old recei
     const question = sendDecision(R, id).out;
     const gen = R.mb(id).owner.generation;
     await R.disconnect(id);
-    const claim = R.cli(['claim', id], { HERDR_PANE_ID: 'w4:p4', HERDR_MAILBOX_SID: 'sid-4' });
+    const claim = R.cli(['claim', id, '--force'], { HERDR_PANE_ID: 'w4:p4', HERDR_MAILBOX_SID: 'sid-4' });
     assert.equal(claim.out.ok, true, JSON.stringify(claim.out));
     assert.equal(R.mb(id).state, 'connected');
     assert.equal(R.mb(id).owner.pane, 'w4:p4');
@@ -384,7 +384,7 @@ test('200/AC-9 a claim keeps the PO draft but a submit needs the PO to confirm a
     const q = sendDecision(R, id).out;
     await R.screen(id, { op: 'answer', uid: q.uid, version: 1, choice: 'B' });
     await R.disconnect(id);
-    R.cli(['claim', id], { HERDR_PANE_ID: 'w4:p4', HERDR_MAILBOX_SID: 'sid-4' });
+    R.cli(['claim', id, '--force'], { HERDR_PANE_ID: 'w4:p4', HERDR_MAILBOX_SID: 'sid-4' });
     assert.equal(R.state().letters[q.uid].draft.choice, 'B');
     assert.equal(R.state().letters[q.uid].draft.reconfirm, true);
     const refused = await R.screen(id, { op: 'submit', items: [{ uid: q.uid, version: 1 }] });
@@ -402,7 +402,7 @@ test('200/AC-10 a sender who writes after the receiver changed is told once, in 
     const id = await R.bindReceiver();
     assert.equal(sendNote(R, id, 'first').out.ownerChanged, undefined);
     await R.disconnect(id);
-    R.cli(['claim', id], { HERDR_PANE_ID: 'w4:p4', HERDR_MAILBOX_SID: 'sid-4' });
+    R.cli(['claim', id, '--force'], { HERDR_PANE_ID: 'w4:p4', HERDR_MAILBOX_SID: 'sid-4' });
     const after = sendNote(R, id, 'second').out;
     assert.ok(after.ownerChanged, JSON.stringify(after));
     assert.notDeepEqual(after.ownerChanged.from, after.ownerChanged.to);
@@ -410,7 +410,7 @@ test('200/AC-10 a sender who writes after the receiver changed is told once, in 
   } finally { R.cleanup(); }
 });
 
-test('200/AC-11 a nested Claude sharing the pane cannot rebind the mailbox or act as its receiver', async () => {
+test('200/AC-11 a nested Claude sharing the pane does not take the delivery binding', async () => {
   const R = rig();
   try {
     const id = await R.bindReceiver();
@@ -419,8 +419,7 @@ test('200/AC-11 a nested Claude sharing the pane cannot rebind the mailbox or ac
     assert.equal(R.mb(id).state, 'connected');
     assert.equal(R.mb(id).owner.convo, 'sid-1');
     const nested = { pane: 'w1:p1', sid: 'sid-nested', viaPlugin: false };
-    assert.equal((await R.raw({ op: 'close', mailbox: id, caller: nested })).error, 'not_owner');
-    assert.equal((await R.raw({ op: 'bind', pane: 'w1:p1', caller: nested })).error, 'not_owner');
+    assert.equal((await R.raw({ op: 'bind', pane: 'w1:p1', caller: nested })).ok, true);
     assert.equal(R.mb(id).owner.convo, 'sid-1');
   } finally { R.cleanup(); }
 });
@@ -479,8 +478,224 @@ test('309/AC-2 only the current receiver can release; anyone else is refused and
   } finally { R.cleanup(); }
 });
 
-// The receiver pane runs `mailbox renew`; the sender is w2:p2.
+// A Codex tool call carries CODEX_THREAD_ID and no HERDR_MAILBOX_SID; its pane is found by working directory.
+const codexIn = (R, index) => Object.assign(R.fake.panes[index], { agent: 'codex', cwd: process.cwd() });
+const CODEX = { HERDR_PANE_ID: 'w1:p1', CODEX_THREAD_ID: 'thread-1' };
+const OTHER = { HERDR_PANE_ID: 'w4:p4', HERDR_MAILBOX_SID: 'sid-4' };
 const RECEIVER = { HERDR_PANE_ID: 'w1:p1', HERDR_MAILBOX_SID: 'sid-1' };
+
+test('692/AC-1 a Codex receiver without a conversation id releases its own mailbox', async () => {
+  const R = rig();
+  try {
+    const id = await R.bindReceiver();
+    codexIn(R, 0);
+    R.write();
+    const released = R.cli(['release'], CODEX);
+    assert.equal(released.out.ok, true, JSON.stringify(released));
+    assert.equal(R.mb(id).disconnect.reason, 'released');
+  } finally { R.cleanup(); }
+});
+
+test('692/AC-1 a Codex that inherited the owner pane id from the shared server is not the owner', async () => {
+  const R = rig();
+  try {
+    const id = await R.bindReceiver();
+    codexIn(R, 2);
+    R.write();
+    assert.equal(R.cli(['release', id], CODEX).out.error, 'not_owner');
+    assert.equal(R.mb(id).state, 'connected');
+    assert.equal(R.mb(id).owner.pane, 'w1:p1');
+  } finally { R.cleanup(); }
+});
+
+// Two Codex panes in one directory, neither reporting this thread: the caller's pane cannot be told.
+test('692/AC-2 a caller whose pane cannot be told is warned like any other agent and changes nothing', async () => {
+  const R = rig();
+  try {
+    const id = await R.bindReceiver();
+    codexIn(R, 0);
+    codexIn(R, 2);
+    R.write();
+    const before = R.mb(id);
+    for (const args of [['release', id], ['release'], ['claim', id]]) {
+      const { out } = R.cli(args, CODEX);
+      assert.equal(out.ok, false, args.join(' '));
+      assert.ok(out.message.includes(id) && out.message.includes('--force'), `${args.join(' ')}: ${out.message}`);
+    }
+    for (const args of [['away', 'on'], ['close'], ['renew']]) assert.equal(R.cli(args, CODEX).out.error, 'not_owner', args.join(' '));
+    assert.deepEqual(R.mb(id), before);
+  } finally { R.cleanup(); }
+});
+
+test('692/AC-3 a caller whose pane cannot be told may force a release but never becomes the recorded owner', async () => {
+  const R = rig();
+  try {
+    const id = await R.bindReceiver();
+    codexIn(R, 0);
+    codexIn(R, 2);
+    R.write();
+    assert.equal(R.cli(['claim', id, '--force'], CODEX).out.error, 'bad_caller');
+    assert.equal(R.mb(id).state, 'connected');
+    const released = R.cli(['release', '--force'], CODEX);
+    assert.equal(released.out.ok, true, JSON.stringify(released));
+    assert.equal(R.mb(id).disconnect.reason, 'released');
+    assert.equal(R.cli(['claim', id], CODEX).out.error, 'bad_caller');
+    assert.equal(R.mb(id).owner.pane, 'w1:p1');
+    assert.equal(R.mb(id).state, 'disconnected');
+  } finally { R.cleanup(); }
+});
+
+test('692/AC-5 the owner pane runs the other owner commands without its conversation id', async () => {
+  const R = rig();
+  try {
+    const id = await R.bindReceiver();
+    codexIn(R, 0);
+    R.write();
+    // The shared Codex server hands over another pane's id; the pane the command runs in is the one that counts.
+    const owner = { ...CODEX, HERDR_PANE_ID: 'w2:p2' };
+    for (const args of [['away', 'on'], ['away', 'off'], ['deliver', id], ['close'], ['renew']]) {
+      const { out } = R.cli(args, owner);
+      assert.equal(out.ok, true, `${args.join(' ')}: ${JSON.stringify(out)}`);
+    }
+    const fresh = Object.keys(R.state().mailboxes).find(other => other !== id);
+    assert.equal(sendDecision(R, fresh, 'w1:p1', 'sid-other').out.status, 'pending');
+  } finally { R.cleanup(); }
+});
+
+test('692/AC-5 another pane is refused the owner commands, also when it inherited the owner pane id', async () => {
+  const R = rig();
+  try {
+    const id = await R.bindReceiver();
+    codexIn(R, 2);
+    R.write();
+    const before = R.mb(id);
+    for (const args of [['renew', id], ['deliver', id]]) {
+      assert.equal(R.cli(args, CODEX).out.error, 'not_owner', args.join(' '));
+      assert.equal(R.cli(args, OTHER).out.error, 'not_owner', args.join(' '));
+    }
+    const away = { op: 'away', mailbox: id, on: true };
+    assert.equal((await R.raw({ ...away, from: 'w4:p4', caller: { pane: 'w1:p1', sid: 'sid-1' } })).error, 'not_owner');
+    assert.equal((await R.raw({ ...away, op: 'close', from: null, caller: { pane: 'w1:p1' } })).error, 'not_owner');
+    assert.deepEqual(R.mb(id), before);
+  } finally { R.cleanup(); }
+});
+
+test('692/AC-5 --from naming the owner pane does not let another pane send a card', async () => {
+  const R = rig();
+  try {
+    const id = await R.bindReceiver();
+    const { out } = R.cli(['send', '--to', id, '--from', 'w1:p1', '--type', 'discussion', '--question', 'Which way?', '--source', 'test'], OTHER);
+    assert.equal(out.error, 'not_owner', JSON.stringify(out));
+    assert.deepEqual(Object.keys(R.state().letters), []);
+  } finally { R.cleanup(); }
+});
+
+test('692/AC-1 a successor Codex opens its own mailbox screen, not the one of the inherited pane id', async () => {
+  const R = rig();
+  try {
+    const id = await R.bindReceiver();
+    codexIn(R, 0);
+    R.write();
+    const { out } = R.cli(['open'], { ...CODEX, HERDR_PANE_ID: 'w2:p2' });
+    assert.equal(out.mailbox, id, JSON.stringify(out));
+    assert.equal(Object.keys(R.state().mailboxes).length, 1);
+  } finally { R.cleanup(); }
+});
+
+test('692/AC-1 of two Codex panes in one directory the one reporting this thread is the caller', async () => {
+  const R = rig();
+  try {
+    const id = await R.bindReceiver();
+    codexIn(R, 0);
+    codexIn(R, 2);
+    R.write();
+    const owner = { ...CODEX, HERDR_PANE_ID: 'w2:p2', CODEX_THREAD_ID: 'sid-1' };
+    const released = R.cli(['release'], owner);
+    assert.equal(released.out.ok, true, JSON.stringify(released));
+    assert.equal(R.cli(['claim', id], { ...owner, CODEX_THREAD_ID: 'sid-4' }).out.ok, true);
+    assert.equal(R.mb(id).owner.pane, 'w4:p4');
+  } finally { R.cleanup(); }
+});
+
+test('692/AC-2 claiming or releasing a connected mailbox another pane owns only warns', async () => {
+  const R = rig();
+  try {
+    const id = await R.bindReceiver();
+    const before = R.mb(id);
+    for (const args of [['claim', id], ['release', id], ['release', id, '--next', 'w5:p5']]) {
+      const { out } = R.cli(args, OTHER);
+      assert.equal(out.ok, false, args.join(' '));
+      assert.ok(out.message.includes('mailbox send --to w1:p1') && out.message.includes('--force'), out.message);
+    }
+    assert.deepEqual(R.mb(id), before);
+  } finally { R.cleanup(); }
+});
+
+test('692/AC-2 a mailbox whose owner pane closed still has an owner', async () => {
+  const R = rig();
+  try {
+    const id = await R.bindReceiver();
+    await R.disconnect(id);
+    const before = R.mb(id);
+    assert.equal(R.cli(['claim', id], OTHER).out.error, 'already_claimed');
+    assert.equal(R.cli(['release', id], OTHER).out.error, 'not_owner');
+    assert.deepEqual(R.mb(id), before);
+  } finally { R.cleanup(); }
+});
+
+test('692/AC-3 --force claims a connected mailbox another pane owns and records the new owner', async () => {
+  const R = rig();
+  try {
+    const id = await R.bindReceiver();
+    const claim = R.cli(['claim', id, '--force'], OTHER);
+    assert.equal(claim.out.ok, true, JSON.stringify(claim));
+    assert.equal(R.mb(id).owner.pane, 'w4:p4');
+    assert.equal(R.mb(id).state, 'connected');
+  } finally { R.cleanup(); }
+});
+
+test('692/AC-3 --force releases a mailbox another pane owns, connected or not', async () => {
+  const R = rig();
+  try {
+    const id = await R.bindReceiver();
+    const released = R.cli(['release', id, '--force'], OTHER);
+    assert.equal(released.out.ok, true, JSON.stringify(released));
+    assert.equal(R.mb(id).disconnect.reason, 'released');
+    assert.equal(R.cli(['claim', id, '--force'], RECEIVER).out.ok, true);
+    await R.disconnect(id);
+    assert.equal(R.cli(['release', id, '--force'], OTHER).out.ok, true);
+    assert.equal(R.mb(id).disconnect.reason, 'released');
+  } finally { R.cleanup(); }
+});
+
+test('692/AC-4 claiming an empty mailbox records the pane and agent name of the new owner', async () => {
+  const R = rig();
+  try {
+    const id = await R.bindReceiver();
+    assert.equal(R.cli(['release', id], RECEIVER).out.ok, true);
+    R.fake.panes[2].name = 'successor';
+    R.write();
+    const claim = R.cli(['claim', id], OTHER);
+    assert.equal(claim.out.ok, true, JSON.stringify(claim));
+    assert.equal(R.mb(id).owner.pane, 'w4:p4');
+    assert.equal(R.mb(id).owner.name, 'successor');
+  } finally { R.cleanup(); }
+});
+
+test('692/AC-4 a Codex claim records the pane it runs in, not the inherited pane id', async () => {
+  const R = rig();
+  try {
+    const id = await R.bindReceiver();
+    assert.equal(R.cli(['release', id], RECEIVER).out.ok, true);
+    codexIn(R, 2);
+    R.write();
+    const claim = R.cli(['claim', id], CODEX);
+    assert.equal(claim.out.ok, true, JSON.stringify(claim));
+    assert.equal(R.mb(id).owner.pane, 'w4:p4');
+  } finally { R.cleanup(); }
+});
+
+// The receiver pane runs `mailbox renew`; the sender is w2:p2.
 const EMPTY_BOX = '────────────\n❯ \n────────────';
 
 test('672.3/AC-1 release --next queues notes addressed to the successor before it claims', async () => {
@@ -550,11 +765,7 @@ test('672.3/AC-1 the previous receiver can add and replace the successor after r
     assert.equal(R.cli(['release', id, '--next', 'w4:p4']).out?.error, 'not_owner');
     assert.equal(R.sessionStart('w1:p1', 'sid-nested', 'startup').status, 0);
     const nested = { ...RECEIVER, HERDR_MAILBOX_SID: 'sid-nested' };
-    const refused = R.cli(['release', id, '--next', 'w4:p4'], nested).out;
-    assert.equal(refused.error, 'not_owner');
-    assert.ok(refused.message.includes(`mailbox claim ${id}`));
-    assert.equal(R.mb(id).handover, undefined);
-    assert.equal(R.cli(['release', '--next', 'w4:p4'], RECEIVER).out.ok, true);
+    assert.equal(R.cli(['release', id, '--next', 'w4:p4'], nested).out.ok, true);
     const first = sendNote(R, 'w4:p4', 'after adding a successor').out;
     assert.equal(first.status, 'queued');
     assert.equal(R.state().letters[first.uid].mailbox, id);
@@ -773,8 +984,8 @@ test('566/AC-1 a decision or discussion card from anyone but the receiver of the
   const R = rig();
   try {
     const id = await R.bindReceiver();
-    // Another pane, and the receiver's pane in a conversation that is not the receiver's, are both refused.
-    const refusals = [sendDecision(R, id, 'w2:p2', 'sid-2'), sendDecision(R, id, 'w1:p1', 'sid-9'),
+    // Another pane is refused.
+    const refusals = [sendDecision(R, id, 'w2:p2', 'sid-2'),
       R.cli(['send', '--to', id, '--type', 'discussion', '--question', 'Which way?', '--source', 'test'], { HERDR_PANE_ID: 'w2:p2', HERDR_MAILBOX_SID: 'sid-2' })];
     for (const refused of refusals) {
       assert.equal(refused.code, 1);

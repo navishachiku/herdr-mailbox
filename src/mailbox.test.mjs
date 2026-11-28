@@ -459,6 +459,7 @@ test('a killed daemon comes back with the letter and the answer draft', async ()
   const s = sandbox();
   try {
     await s.bind();
+    s.env.HERDR_PANE_ID = TO; // a card is sent from the owner pane
     const sent = s.cli('send', '--to', TO, '--type', 'decision', '--question', 'Install it?', '--option', 'yes', '--option', 'no', '--tradeoff', 'faster, but one more thing to keep', '--tradeoff', 'nothing new, but done by hand', '--why-open', 'no rule covers it', '--recommend', 'A', '--from', TO, '--source', 'test');
     assert.equal(sent.code, 0);
     const uid = sent.out.uid;
