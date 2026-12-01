@@ -104,6 +104,7 @@ const entry = RUN;
 const cmdFile = path.join(BIN_DIR, 'mailbox.cmd');
 const cmdText = `@node "${RUN}" %*\r\n`;
 const link = path.join(BIN_DIR, 'mailbox');
+const shText = `#!/bin/sh\nexec node '${posix(RUN).replaceAll("'", "'\\''")}' "$@"\n`;
 
 const psUserPath = script => {
   const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8' });
@@ -136,6 +137,11 @@ const installPath = () => {
     const text = readText(cmdFile);
     if (text && text !== cmdText) die(`${cmdFile} exists and is not ours; remove it first`);
     if (writeFile(cmdFile, cmdText)) { manifest.added.cmd = true; say(`created ${cmdFile}`); }
+    if (!fs.existsSync(link)) {
+      fs.writeFileSync(link, shText, { flag: 'wx', mode: 0o755 });
+      manifest.added.sh = true;
+      say(`created ${link}`);
+    }
     const parts = getUserPath().split(';').filter(Boolean);
     if (!parts.some(p => sameDir(p, BIN_DIR))) {
       setUserPath([...parts, BIN_DIR].join(';'));
@@ -167,6 +173,10 @@ const installPath = () => {
 };
 const uninstallPath = () => {
   if (WIN) {
+    if (manifest.added.sh && fs.lstatSync(link, { throwIfNoEntry: false })?.isFile() && readText(link) === shText) {
+      fs.rmSync(link);
+      say(`removed ${link}`);
+    }
     if (manifest.added.cmd && readText(cmdFile) === cmdText) { fs.rmSync(cmdFile); say(`removed ${cmdFile}`); }
     if (manifest.userPath) {
       setUserPath(getUserPath().split(';').filter(p => p && !sameDir(p, BIN_DIR)).join(';'));
@@ -330,6 +340,10 @@ const cmd = process.argv[2];
 if (cmd === 'install') {
   // A hook file that cannot be read stops the install before anything is written, so a rerun never meets a half-recorded state.
   for (const file of [CODEX_HOOKS, AGY_HOOKS, SETTINGS]) readHookFile(file);
+  if (WIN) {
+    const launcher = fs.lstatSync(link, { throwIfNoEntry: false });
+    if (launcher && (!launcher.isFile() || readText(link) !== shText)) die(`${link} exists and is not ours; remove it first`);
+  }
   installStable(); installPath(); installHooks(); installCodex(); installAgy(); installCodexHook(); installAgyHook();
   save();
   say('done. Open a new terminal, restart Claude Code sessions that should get mail, trust the new hook in Codex when it asks, and press prefix+shift+r in herdr.');

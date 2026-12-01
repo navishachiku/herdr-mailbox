@@ -49,6 +49,44 @@ test('228/AC-1 install puts mailbox on the PATH of a new shell', { skip: !posix 
   assert.equal(sh.stdout.trim(), link);
 });
 
+test('714 Windows setup adds a Bash launcher and removes it on uninstall', { skip: !posix }, t => {
+  const sandbox = newHome();
+  t.after(() => fs.rmSync(sandbox, { recursive: true }));
+  const home = path.join(sandbox, "A user's $home");
+  const bin = path.join(home, '.local', 'bin');
+  const launcher = path.join(bin, 'mailbox');
+  const setup = `
+    import childProcess from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { pathToFileURL } from 'node:url';
+    const spawnSync = childProcess.spawnSync;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    childProcess.spawnSync = (file, args, options) => {
+      if (file !== 'powershell') return spawnSync(file, args, options);
+      if (!args.at(-1).includes('.GetValue(')) throw new Error('unexpected registry write');
+      return { status: 0, stdout: ${JSON.stringify(bin + '\n')} };
+    };
+    syncBuiltinESMExports();
+    await import(pathToFileURL(process.argv[1]));
+  `;
+  const env = {
+    ...process.env, HOME: home, USERPROFILE: home,
+    CLAUDE_CONFIG_DIR: path.join(home, '.claude'), CODEX_HOME: path.join(home, '.codex'),
+    PATH: [bin, nodeDir, '/usr/bin', '/bin'].join(path.delimiter),
+  };
+  const runSetup = cmd => spawnSync(process.execPath, ['--input-type=module', '-e', setup, SETUP, cmd], { encoding: 'utf8', env });
+  const installed = runSetup('install');
+  assert.equal(installed.status, 0, installed.stderr);
+  assert.ok(fs.existsSync(path.join(bin, 'mailbox.cmd')));
+  const bash = spawnSync('bash', ['--noprofile', '--norc', '-c', 'mailbox --help'], { encoding: 'utf8', env });
+  assert.equal(bash.status, 0, bash.stderr);
+  assert.match(bash.stdout, /^usage:\n  mailbox /);
+  const uninstalled = runSetup('uninstall');
+  assert.equal(uninstalled.status, 0, uninstalled.stderr);
+  assert.equal(fs.existsSync(launcher), false);
+  assert.equal(fs.existsSync(path.join(bin, 'mailbox.cmd')), false);
+});
+
 test('228/AC-2 AC-4 install keeps existing hooks, adds ours once, and rerunning changes nothing', () => {
   const home = newHome();
   const file = path.join(home, '.claude', 'settings.json');
