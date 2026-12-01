@@ -552,6 +552,38 @@ test('201/AC-14 UserPromptSubmit restores the disclaimer and metadata from the h
   for (const value of [disclaimer, a.uid, b.uid, batch.id, 'w1:p2', sender]) assert.ok(context.includes(value), value);
 });
 
+test('715 UserPromptSubmit gives reply instructions only for other senders', async t => {
+  const r = rig(t, { mergeMs: 100 });
+  const mb = await r.bind();
+  const sender = await r.bind('w1:p2');
+  const q = r.decision(mb);
+  const generation = r.state().mailboxes[mb].owner.generation;
+  const answered = await r.raw({ op: 'answer', mailbox: mb, generation, uid: q.uid, version: 1, choice: 'B' });
+  assert.equal(answered.ok, true);
+  const submitted = await r.raw({ op: 'submit', mailbox: mb, generation, items: [{ uid: q.uid, version: 1 }] });
+  assert.equal(submitted.results[0].ok, true);
+  await r.confirmed(q.uid);
+  const note = r.note(mb, 'report from another sender');
+  await r.confirmed(note.uid);
+
+  const instruction = id => `; reply to ${id} whenever the message asks you to report or answer, even if the work is done; skip the reply only if the message asks for nothing and you would just confirm receipt`;
+  const item = (index, uid) => {
+    const prompt = r.prompts()[index].argv[3];
+    const result = spawnSync(process.execPath, [path.join(here, 'prompt-submit.mjs')], {
+      env: { ...r.env, ...RECEIVER_ENV },
+      input: JSON.stringify({ prompt, session_id: 'sid-w1:p1', transcript_path: r.transcript }),
+      encoding: 'utf8', timeout: 15000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const { hookSpecificOutput } = JSON.parse(result.stdout);
+    const line = hookSpecificOutput.additionalContext.split('\n').find(line => line.includes(`uid ${uid} from `));
+    assert.ok(line, uid);
+    return line;
+  };
+  assert.ok(item(1, note.uid).endsWith(instruction(sender)));
+  assert.match(item(0, q.uid), /\(pane w1:p1\)$/);
+});
+
 test('201/AC-14 UserPromptSubmit reads a pasted header marker but ignores markers inside ordinary content', async t => {
   const r = rig(t);
   const mb = await r.bind();

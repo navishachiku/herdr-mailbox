@@ -49,7 +49,7 @@ async function peopleOf(senders, receiverPane) {
     let label = pane;
     let space;
     try { const p = await herdr.paneGet(pane); label = p.label || pane; space = p.workspace_id; } catch { /* pane gone: the id is all we have */ }
-    const mine = Object.values(api.state.mailboxes).find(b => b.state === 'connected' && b.owner?.pane === pane);
+    const mine = pane === receiverPane ? undefined : Object.values(api.state.mailboxes).find(b => b.state === 'connected' && b.owner?.pane === pane);
     let sig = receiverPane ? await signatureFor(pane, receiverPane) : null;
     if (sig && space && receiverSpace && space !== receiverSpace) {
       const [head, ...rest] = sig.split('/');
@@ -125,8 +125,6 @@ async function sendMailboxBatch(box, kind, letters, owner) {
   const voided = unannouncedVoids(box.id);
   const people = await peopleOf(letters.map(l => l.sender), owner.pane);
   const sigs = Object.fromEntries(Object.entries(people).map(([pane, who]) => [pane, who.sig]));
-  // A sender writing to its own mailbox needs no reply address.
-  for (const who of Object.values(people)) if (who.mailbox === box.id) who.mailbox = undefined;
   const batch = newBatch(box, kind, letters, owner.pane, owner.transcript, owner.convo, {
     full: id => (kind === 'replies' ? repliesBatch({ id, letters, people, voided }) : notesBatch({ id, letters, people, voided })),
     notice: (id, file) => fileNotice({ id, letters, people, file, replies: kind === 'replies' }),
